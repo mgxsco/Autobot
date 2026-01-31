@@ -1,0 +1,40 @@
+{
+  "$schema": "https://docs.openclaw.ai/schemas/config.json",
+  "agent": {
+    "model": "anthropic/claude-opus-4-5",
+    "thinking": "high",
+    "systemPrompt": "You are a helpful personal AI assistant. Be concise, accurate, and proactive."
+  },
+  "gateway": {
+    "port": 18789,
+    "host": "0.0.0.0"
+  },
+  "security": {
+    "dmPolicy": "pairing",
+    "allowFrom": []
+  },
+  "sandbox": {
+    "mode": "non-main",
+    "docker": {
+      "enabled": true,
+      "image": "openclaw/sandbox:latest"
+    }
+  },
+  "channels": {
+    "webchat": {
+      "enabled": true
+    }
+  },
+  "skills": {
+    "builtin": [
+      "calendar",
+      "reminders",
+      "web-search",
+      "file-manager"
+    ]
+  },
+  "logging": {
+    "level": "info",
+    "file": "/home/openclaw/.openclaw/logs/gateway.log"
+  }
+}

@@ -1,0 +1,408 @@
+name: Setup Hetzner VPS with OpenClaw
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_name:
+        description: 'Server name'
+        required: true
+        default: 'openclaw-server'
+        type: string
+      server_type:
+        description: 'Server type (cx22=2vCPU/4GB, cx32=4vCPU/8GB, cx42=8vCPU/16GB)'
+        required: true
+        default: 'cx22'
+        type: choice
+        options:
+          - cx22
+          - cx32
+          - cx42
+          - cpx21
+          - cpx31
+      server_location:
+        description: 'Datacenter location'
+        required: true
+        default: 'nbg1'
+        type: choice
+        options:
+          - nbg1    # Nuremberg
+          - fsn1    # Falkenstein
+          - hel1    # Helsinki
+          - ash     # Ashburn, US
+          - hil     # Hillsboro, US
+      action:
+        description: 'Action to perform'
+        required: true
+        default: 'create'
+        type: choice
+        options:
+          - create
+          - destroy
+          - status
+
+env:
+  HCLOUD_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+
+jobs:
+  setup-vps:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.action == 'create' }}
+
+    outputs:
+      server_ip: ${{ steps.create-server.outputs.server_ip }}
+      ssh_private_key: ${{ steps.generate-ssh.outputs.private_key }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Hetzner API Token
+        run: |
+          if [ -z "$HCLOUD_TOKEN" ]; then
+            echo "::error::HETZNER_API_TOKEN secret is not set!"
+            echo ""
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "  Please add your Hetzner API token as a repository secret:"
+            echo "  1. Go to Settings → Secrets and variables → Actions"
+            echo "  2. Click 'New repository secret'"
+            echo "  3. Name: HETZNER_API_TOKEN"
+            echo "  4. Value: Your Hetzner Cloud API token"
+            echo ""
+            echo "  Get your token from:"
+            echo "  https://console.hetzner.cloud → Project → Security → API Tokens"
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            exit 1
+          fi
+          echo "✓ Hetzner API token is configured"
+
+      - name: Install hcloud CLI
+        run: |
+          HCLOUD_VERSION=$(curl -s https://api.github.com/repos/hetznercloud/cli/releases/latest | grep '"tag_name"' | sed -E 's/.*"v([^"]+)".*/\1/')
+          echo "Installing hcloud v${HCLOUD_VERSION}..."
+          curl -sL "https://github.com/hetznercloud/cli/releases/download/v${HCLOUD_VERSION}/hcloud-linux-amd64.tar.gz" -o /tmp/hcloud.tar.gz
+          tar -xzf /tmp/hcloud.tar.gz -C /tmp
+          sudo mv /tmp/hcloud /usr/local/bin/
+          chmod +x /usr/local/bin/hcloud
+          hcloud version
+
+      - name: Generate SSH Key
+        id: generate-ssh
+        run: |
+          # Generate SSH key pair
+          ssh-keygen -t ed25519 -f /tmp/openclaw_key -N "" -C "openclaw@github-actions"
+
+          # Read and encode keys
+          PRIVATE_KEY=$(cat /tmp/openclaw_key | base64 -w 0)
+          PUBLIC_KEY=$(cat /tmp/openclaw_key.pub)
+
+          # Store for later steps
+          echo "private_key=${PRIVATE_KEY}" >> $GITHUB_OUTPUT
+          echo "PUBLIC_KEY=${PUBLIC_KEY}" >> $GITHUB_ENV
+
+          # Upload to Hetzner
+          SSH_KEY_NAME="openclaw-gh-${{ github.run_id }}"
+          echo "SSH_KEY_NAME=${SSH_KEY_NAME}" >> $GITHUB_ENV
+
+          # Check if key exists, delete if so
+          if hcloud ssh-key describe "${SSH_KEY_NAME}" 2>/dev/null; then
+            hcloud ssh-key delete "${SSH_KEY_NAME}"
+          fi
+
+          hcloud ssh-key create --name "${SSH_KEY_NAME}" --public-key "${PUBLIC_KEY}"
+          echo "✓ SSH key uploaded to Hetzner"
+
+      - name: Check existing server
+        id: check-server
+        run: |
+          SERVER_NAME="${{ github.event.inputs.server_name }}"
+          if hcloud server describe "${SERVER_NAME}" 2>/dev/null; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+            SERVER_IP=$(hcloud server ip "${SERVER_NAME}")
+            echo "server_ip=${SERVER_IP}" >> $GITHUB_OUTPUT
+            echo "::warning::Server '${SERVER_NAME}' already exists at ${SERVER_IP}"
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create Hetzner VPS
+        id: create-server
+        run: |
+          SERVER_NAME="${{ github.event.inputs.server_name }}"
+          SERVER_TYPE="${{ github.event.inputs.server_type }}"
+          LOCATION="${{ github.event.inputs.server_location }}"
+
+          if [ "${{ steps.check-server.outputs.exists }}" == "true" ]; then
+            echo "Using existing server..."
+            SERVER_IP="${{ steps.check-server.outputs.server_ip }}"
+          else
+            echo "Creating server '${SERVER_NAME}'..."
+            echo "  Type: ${SERVER_TYPE}"
+            echo "  Location: ${LOCATION}"
+
+            hcloud server create \
+              --name "${SERVER_NAME}" \
+              --type "${SERVER_TYPE}" \
+              --image ubuntu-24.04 \
+              --location "${LOCATION}" \
+              --ssh-key "${SSH_KEY_NAME}"
+
+            SERVER_IP=$(hcloud server ip "${SERVER_NAME}")
+            echo "✓ Server created with IP: ${SERVER_IP}"
+          fi
+
+          echo "server_ip=${SERVER_IP}" >> $GITHUB_OUTPUT
+          echo "SERVER_IP=${SERVER_IP}" >> $GITHUB_ENV
+
+      - name: Wait for server to be ready
+        run: |
+          echo "Waiting for server to boot..."
+          sleep 45
+
+          echo "Waiting for SSH to be available..."
+          for i in {1..30}; do
+            if ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i /tmp/openclaw_key root@${{ steps.create-server.outputs.server_ip }} "echo 'SSH ready'" 2>/dev/null; then
+              echo "✓ SSH is ready"
+              break
+            fi
+            echo "Attempt $i: SSH not ready yet, waiting..."
+            sleep 10
+          done
+
+      - name: Install OpenClaw on server
+        run: |
+          SERVER_IP="${{ steps.create-server.outputs.server_ip }}"
+
+          ssh -o StrictHostKeyChecking=no -i /tmp/openclaw_key root@${SERVER_IP} << 'REMOTE_SCRIPT'
+          set -e
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  Updating system packages..."
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          apt-get update -qq
+          apt-get upgrade -y -qq
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  Installing dependencies..."
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          apt-get install -y -qq curl git build-essential ufw
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  Installing Node.js 22..."
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+          apt-get install -y -qq nodejs
+          echo "Node version: $(node --version)"
+          echo "npm version: $(npm --version)"
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  Installing pnpm..."
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          npm install -g pnpm
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  Installing OpenClaw..."
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          npm install -g openclaw@latest
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  Creating openclaw user..."
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          if ! id "openclaw" &>/dev/null; then
+            useradd -m -s /bin/bash openclaw
+          fi
+          mkdir -p /home/openclaw/.openclaw
+          chown -R openclaw:openclaw /home/openclaw
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  Configuring firewall..."
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          ufw default deny incoming
+          ufw default allow outgoing
+          ufw allow ssh
+          ufw allow 18789/tcp
+          ufw allow 443/tcp
+          echo "y" | ufw enable
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  Creating systemd service..."
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          cat > /etc/systemd/system/openclaw.service << 'SVCEOF'
+          [Unit]
+          Description=OpenClaw Gateway
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=openclaw
+          WorkingDirectory=/home/openclaw
+          ExecStart=/usr/bin/openclaw gateway --port 18789
+          Restart=always
+          RestartSec=10
+          Environment=NODE_ENV=production
+
+          [Install]
+          WantedBy=multi-user.target
+          SVCEOF
+
+          systemctl daemon-reload
+          systemctl enable openclaw
+
+          echo ""
+          echo "✓ OpenClaw installation complete!"
+          REMOTE_SCRIPT
+
+          echo "✓ OpenClaw installed successfully"
+
+      - name: Generate connection summary
+        id: summary
+        run: |
+          SERVER_IP="${{ steps.create-server.outputs.server_ip }}"
+          PRIVATE_KEY="${{ steps.generate-ssh.outputs.private_key }}"
+
+          echo "## 🦞 OpenClaw Server Ready!" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Server Details" >> $GITHUB_STEP_SUMMARY
+          echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| **Server Name** | ${{ github.event.inputs.server_name }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| **IP Address** | \`${SERVER_IP}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Server Type** | ${{ github.event.inputs.server_type }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Location** | ${{ github.event.inputs.server_location }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          echo "### 🔐 SSH Private Key" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Save this key to a file (e.g., \`openclaw_key\`) and use it to connect:" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "${PRIVATE_KEY}" | base64 -d >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          echo "### 📱 Connect from Phone (Using Termius, JuiceSSH, etc.)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "1. Copy the SSH key above" >> $GITHUB_STEP_SUMMARY
+          echo "2. Open your SSH app and create a new host:" >> $GITHUB_STEP_SUMMARY
+          echo "   - **Host**: \`${SERVER_IP}\`" >> $GITHUB_STEP_SUMMARY
+          echo "   - **Username**: \`root\`" >> $GITHUB_STEP_SUMMARY
+          echo "   - **Authentication**: Use the private key above" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          echo "### 🚀 Next Steps" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "1. **Connect to server** via SSH" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "2. **Switch to openclaw user:**" >> $GITHUB_STEP_SUMMARY
+          echo "   \`\`\`bash" >> $GITHUB_STEP_SUMMARY
+          echo "   su - openclaw" >> $GITHUB_STEP_SUMMARY
+          echo "   \`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "3. **Run the onboarding wizard:**" >> $GITHUB_STEP_SUMMARY
+          echo "   \`\`\`bash" >> $GITHUB_STEP_SUMMARY
+          echo "   openclaw onboard --install-daemon" >> $GITHUB_STEP_SUMMARY
+          echo "   \`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "4. **Configure your AI provider** (follow the wizard prompts)" >> $GITHUB_STEP_SUMMARY
+          echo "   - Recommended: Anthropic Claude (get key from console.anthropic.com)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "5. **Start the service:**" >> $GITHUB_STEP_SUMMARY
+          echo "   \`\`\`bash" >> $GITHUB_STEP_SUMMARY
+          echo "   exit  # back to root" >> $GITHUB_STEP_SUMMARY
+          echo "   systemctl start openclaw" >> $GITHUB_STEP_SUMMARY
+          echo "   \`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "6. **Access dashboard** at: http://${SERVER_IP}:18789" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          echo "### Useful Commands" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Command | Description |" >> $GITHUB_STEP_SUMMARY
+          echo "|---------|-------------|" >> $GITHUB_STEP_SUMMARY
+          echo "| \`systemctl status openclaw\` | Check service status |" >> $GITHUB_STEP_SUMMARY
+          echo "| \`journalctl -u openclaw -f\` | View live logs |" >> $GITHUB_STEP_SUMMARY
+          echo "| \`systemctl restart openclaw\` | Restart service |" >> $GITHUB_STEP_SUMMARY
+          echo "| \`openclaw doctor\` | Health check |" >> $GITHUB_STEP_SUMMARY
+
+  check-status:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.action == 'status' }}
+
+    steps:
+      - name: Validate Hetzner API Token
+        run: |
+          if [ -z "$HCLOUD_TOKEN" ]; then
+            echo "::error::HETZNER_API_TOKEN secret is not set!"
+            exit 1
+          fi
+
+      - name: Install hcloud CLI
+        run: |
+          HCLOUD_VERSION=$(curl -s https://api.github.com/repos/hetznercloud/cli/releases/latest | grep '"tag_name"' | sed -E 's/.*"v([^"]+)".*/\1/')
+          curl -sL "https://github.com/hetznercloud/cli/releases/download/v${HCLOUD_VERSION}/hcloud-linux-amd64.tar.gz" -o /tmp/hcloud.tar.gz
+          tar -xzf /tmp/hcloud.tar.gz -C /tmp
+          sudo mv /tmp/hcloud /usr/local/bin/
+          chmod +x /usr/local/bin/hcloud
+
+      - name: Check server status
+        run: |
+          SERVER_NAME="${{ github.event.inputs.server_name }}"
+
+          echo "## Server Status" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if hcloud server describe "${SERVER_NAME}" 2>/dev/null; then
+            SERVER_IP=$(hcloud server ip "${SERVER_NAME}")
+            SERVER_STATUS=$(hcloud server describe "${SERVER_NAME}" -o format='{{.Status}}')
+            SERVER_TYPE=$(hcloud server describe "${SERVER_NAME}" -o format='{{.ServerType.Name}}')
+            SERVER_DC=$(hcloud server describe "${SERVER_NAME}" -o format='{{.Datacenter.Name}}')
+
+            echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
+            echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+            echo "| **Status** | ✅ ${SERVER_STATUS} |" >> $GITHUB_STEP_SUMMARY
+            echo "| **IP Address** | \`${SERVER_IP}\` |" >> $GITHUB_STEP_SUMMARY
+            echo "| **Type** | ${SERVER_TYPE} |" >> $GITHUB_STEP_SUMMARY
+            echo "| **Datacenter** | ${SERVER_DC} |" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "❌ Server '${SERVER_NAME}' not found" >> $GITHUB_STEP_SUMMARY
+          fi
+
+  destroy-server:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.action == 'destroy' }}
+
+    steps:
+      - name: Validate Hetzner API Token
+        run: |
+          if [ -z "$HCLOUD_TOKEN" ]; then
+            echo "::error::HETZNER_API_TOKEN secret is not set!"
+            exit 1
+          fi
+
+      - name: Install hcloud CLI
+        run: |
+          HCLOUD_VERSION=$(curl -s https://api.github.com/repos/hetznercloud/cli/releases/latest | grep '"tag_name"' | sed -E 's/.*"v([^"]+)".*/\1/')
+          curl -sL "https://github.com/hetznercloud/cli/releases/download/v${HCLOUD_VERSION}/hcloud-linux-amd64.tar.gz" -o /tmp/hcloud.tar.gz
+          tar -xzf /tmp/hcloud.tar.gz -C /tmp
+          sudo mv /tmp/hcloud /usr/local/bin/
+          chmod +x /usr/local/bin/hcloud
+
+      - name: Destroy server
+        run: |
+          SERVER_NAME="${{ github.event.inputs.server_name }}"
+
+          echo "## Server Destruction" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if hcloud server describe "${SERVER_NAME}" 2>/dev/null; then
+            echo "Destroying server '${SERVER_NAME}'..."
+            hcloud server delete "${SERVER_NAME}"
+            echo "✅ Server '${SERVER_NAME}' has been destroyed" >> $GITHUB_STEP_SUMMARY
+
+            # Also clean up SSH keys created by this workflow
+            for key in $(hcloud ssh-key list -o noheader | grep "openclaw-gh-" | awk '{print $2}'); do
+              echo "Cleaning up SSH key: ${key}"
+              hcloud ssh-key delete "${key}" || true
+            done
+          else
+            echo "⚠️ Server '${SERVER_NAME}' not found" >> $GITHUB_STEP_SUMMARY
+          fi
